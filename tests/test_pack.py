@@ -21,6 +21,7 @@ import importlib
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -326,6 +327,47 @@ class HandoffPackTest(unittest.TestCase):
             txt = f.read()
         self.assertIn("version_info", txt)
         self.assertIn("3, 9", txt)
+
+    def test_launcher_uses_real_crlf_newlines(self):
+        """**回归（2026-10-24 真实事故）**：`启动.bat` 被写成"一整行字面量 `\\r\\n`" ⇒
+        双击后 cmd 一闪而过、用户以为程序坏了。
+
+        ⚠️ 上一版的最终检查栽在这里：它断言的是 `count(b"\\r\\n") == count(b"\\n")` ——
+        整份文件**一个换行都没有**时 `0 == 0`，于是"通过"（假绿）。所以这里必须同时断言
+        「换行数够多」+「没有字面量 `\\r\\n`」+「真的能跑」（下一条用例）。
+        """
+        with open(os.path.join(REPO, "启动.bat"), "rb") as f:
+            data = f.read()
+        self.assertGreater(data.count(b"\r\n"), 30,
+                           "启动.bat 的真换行太少（是不是又被写成一整行了？）")
+        self.assertEqual(data.count(b"\n"), data.count(b"\r\n"), "有裸 LF：cmd 会解析错")
+        self.assertNotIn(b"\\r\\n", data, "文件里是**字面量** `\\r\\n`，不是真换行")
+        self.assertEqual(0, len([b for b in data if b > 127]), "启动.bat 应当是纯 ASCII")
+        self.assertTrue(data.endswith(b"\r\n"), "应以换行结尾")
+
+    def test_launcher_really_runs_under_cmd(self):
+        """把 `启动.bat` 复制到临时目录、配一个桩 `app.py`，**真跑一遍 `cmd /c`**。
+
+        这条能挡住"语法层面看不出来、但 cmd 解析即退出"的所有形态（换行/引号/标签写错），
+        而字节断言只能挡住换行这一种。
+        """
+        if os.name != "nt":
+            self.skipTest("只在 Windows 上真跑 .bat")
+        room = tempfile.mkdtemp(prefix="launcher-")
+        self.addCleanup(shutil.rmtree, room, ignore_errors=True)
+        with open(os.path.join(REPO, "启动.bat"), "rb") as f:
+            bat = f.read()
+        with open(os.path.join(room, "启动.bat"), "wb") as f:
+            f.write(bat)
+        _write(os.path.join(room, "app.py"), "print('STUB APP RAN')\n")
+        # `pause >nul` 在 stdin 是管道时会立即返回；超时上限只是"万一挂了"的保险。
+        p = subprocess.run(["cmd", "/c", "启动.bat"], cwd=room, input="\n",
+                           capture_output=True, text=True, timeout=90,
+                           encoding="gbk", errors="replace")
+        self.assertEqual(0, p.returncode, p.stdout + p.stderr)
+        self.assertIn("STUB APP RAN", p.stdout,
+                      "cmd 没跑到 `python app.py`：%r" % (p.stdout + p.stderr,))
+        self.assertIn("Server stopped", p.stdout)
 
     def test_handoff_package_is_self_contained_and_clean(self):
         zpath, man = self._build()
