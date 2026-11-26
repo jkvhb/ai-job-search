@@ -30,9 +30,15 @@ MAX_OBJECTS = 20000                         # 对象数
 MAX_DEPTH = 32                              # 页树 / 引用链深度
 MAX_OUTPUT_CHARS = 2000000                  # 输出字符数
 DEFAULT_MAX_PAGES = 50
+#: 扫描件 OCR：最多取几页、单图/总量上限（没有解码器，超了只跳过并说明，不偷偷缩小）
+DEFAULT_IMAGE_PAGES = 10
+MAX_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_IMAGE_TOTAL = 16 * 1024 * 1024
 
 #: `extract_text` 的返回值（namedtuple：`_fields` 是公开契约，测试钉着它）
 PdfText = collections.namedtuple("PdfText", "text pages chars warnings")
+#: `extract_page_images` 的元素：第几页（从 1 起）、mime、图片字节
+PageImage = collections.namedtuple("PageImage", "page mime data")
 
 
 class PdfError(Exception):
@@ -352,18 +358,19 @@ class _Doc:
                 return d
         raise PdfError("这份 PDF 里找不到文档目录（/Catalog）—— 文件可能不完整或已损坏")
 
-    def pages(self, max_pages):
+    def pages(self, max_pages, truncate=False):
+        self.truncated_pages = False
         root = self.catalog()
         node = self.resolve(root.get("Pages"))
         if not isinstance(node, dict):
             raise PdfError("这份 PDF 里找不到页树（/Pages）—— 文件可能不完整或已损坏")
         out = []
-        self._walk(node, 0, out, max_pages)
+        self._walk(node, 0, out, max_pages, truncate)
         if not out:
             raise PdfError("这份 PDF 里没有任何一页")
         return out
 
-    def _walk(self, node, depth, out, max_pages):
+    def _walk(self, node, depth, out, max_pages, truncate=False):
         if depth > MAX_DEPTH:
             raise PdfError("这份 PDF 的页树嵌套太深（超过 %d 层）" % MAX_DEPTH)
         d = self.resolve(node)
@@ -372,10 +379,18 @@ class _Doc:
         kids = d.get("Kids")
         if isinstance(kids, list):
             for kid in kids:
-                self._walk(kid, depth + 1, out, max_pages)
+                if truncate and len(out) >= max_pages:
+                    self.truncated_pages = True
+                    return
+                self._walk(kid, depth + 1, out, max_pages, truncate)
+            if truncate and len(out) >= max_pages:
+                self.truncated_pages = True
+            return
+        if truncate and len(out) >= max_pages:
+            self.truncated_pages = True
             return
         out.append(d)
-        if len(out) > max_pages:
+        if len(out) > max_pages and not truncate:
             raise PdfError("这份 PDF 超过 %d 页（已读到第 %d 页就停）—— 简历不该这么长；"
                            "请只上传简历那几页" % (max_pages, len(out)))
 
@@ -884,9 +899,114 @@ def _normalise(text):
     return "\n".join(out).strip()
 
 
-# ---------------------------------------------------------------- 公开接口
-def extract_text(data, *, max_pages=DEFAULT_MAX_PAGES):
-    """从电子版 PDF 里抽文字。**坏输入一律 `PdfError`（人话）**，绝不返回半真半假的结果。"""
+# ---------------------------------------------------------------- 图片（扫描件 OCR 用）
+def _png_bytes(width, height, comps, raw):
+    """把未压缩的 8 位 RGB/灰度像素拼成 PNG（零依赖：`zlib` + 手写 chunk）。"""
+    if width <= 0 or height <= 0 or comps not in (1, 3):
+        return None
+    stride = width * comps
+    if len(raw) < stride * height:
+        return None
+    body = bytearray()
+    for y in range(height):
+        body.append(0)                                   # 每行 filter=0（不过滤）
+        body += raw[y * stride:(y + 1) * stride]
+
+    def chunk(tag, payload):
+        return (len(payload).to_bytes(4, "big") + tag + payload
+                + zlib.crc32(tag + payload).to_bytes(4, "big"))
+
+    ihdr = (width.to_bytes(4, "big") + height.to_bytes(4, "big")
+            + bytes([8, {1: 0, 3: 2}[comps], 0, 0, 0]))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(body), 6)) + chunk(b"IEND", b""))
+
+
+def _image_payload(doc, stream, page_no, warnings):
+    """一张图 → `(mime, bytes, 面积)`；支持不了返回 None 并**点名原因**。"""
+    d = stream.dict
+    filters = doc.resolve(d.get("Filter"))
+    names = [filters] if isinstance(filters, str) else []
+    if isinstance(filters, list):
+        for f in filters:
+            f = doc.resolve(f)
+            if isinstance(f, str):
+                names.append(f)
+    try:
+        w = int(doc.resolve(d.get("Width")))
+        h = int(doc.resolve(d.get("Height")))
+    except (TypeError, ValueError):
+        w = h = 0
+    area = max(0, w) * max(0, h)
+    if len(names) == 1 and names[0] in ("DCTDecode", "DCT"):
+        if not stream.raw:
+            return None
+        return ("image/jpeg", stream.raw, area)          # JPEG 原样：不解码、不重编码
+    if len(names) == 1 and names[0] in ("JPXDecode", "CCITTFaxDecode", "JBIG2Decode"):
+        warnings.append("第 %d 页的图片用了不支持的压缩格式 %s，跳过" % (page_no, names[0]))
+        return None
+    if len(names) == 1 and names[0] in ("FlateDecode", "Fl"):
+        try:
+            raw = doc.stream_bytes(stream)
+        except PdfError as e:
+            warnings.append("第 %d 页的图片解开失败（%s），跳过" % (page_no, e))
+            return None
+        if raw is None:
+            return None
+        cs = doc.resolve(d.get("ColorSpace"))
+        comps = {"DeviceRGB": 3, "DeviceGray": 1}.get(cs) if isinstance(cs, str) else None
+        try:
+            bpc = int(doc.resolve(d.get("BitsPerComponent")))
+        except (TypeError, ValueError):
+            bpc = 0
+        if d.get("ImageMask") or comps is None or bpc != 8:
+            warnings.append("第 %d 页的图片不是 8 位 RGB/灰度，跳过" % page_no)
+            return None
+        if d.get("SMask"):
+            warnings.append("第 %d 页的图片带透明通道（已忽略透明，按不透明处理）" % page_no)
+        png = _png_bytes(w, h, comps, raw)
+        if png is None:
+            warnings.append("第 %d 页的图片数据不完整，跳过" % page_no)
+            return None
+        return ("image/png", png, area)
+    if names:
+        warnings.append("第 %d 页的图片格式 %s 不支持，跳过" % (page_no, "、".join(names)))
+    return None
+
+
+def _images_in(doc, ref, page_no, warnings, depth):
+    """`/XObject` 引用 → 图（`/Subtype /Image`）或往里再钻一层（`/Subtype /Form`）。"""
+    obj = doc.resolve(ref)
+    if not isinstance(obj, _Stream):
+        return []
+    d = obj.dict
+    sub = doc.resolve(d.get("Subtype"))
+    if sub == "Image":
+        got = _image_payload(doc, obj, page_no, warnings)
+        return [] if got is None else [got]
+    if sub == "Form" and depth < 2:
+        res = doc.resolve(d.get("Resources"))
+        table = doc.resolve(res.get("XObject")) if isinstance(res, dict) else None
+        out = []
+        if isinstance(table, dict):
+            for _name, r in table.items():
+                out.extend(_images_in(doc, r, page_no, warnings, depth + 1))
+        return out
+    return []
+
+
+def _page_images(doc, page, page_no, warnings):
+    res = _page_resources(doc, page)
+    table = doc.resolve(res.get("XObject")) if isinstance(res, dict) else None
+    out = []
+    if isinstance(table, dict):
+        for _name, ref in table.items():
+            out.extend(_images_in(doc, ref, page_no, warnings, 0))
+    return out
+
+
+def _check_pdf(data):
+    """公共入口校验（`extract_text` 与 `extract_page_images` 共用同一套人话错误）。"""
     if isinstance(data, bytearray):
         data = bytes(data)
     if not isinstance(data, bytes):
@@ -897,7 +1017,17 @@ def extract_text(data, *, max_pages=DEFAULT_MAX_PAGES):
         raise PdfError("这不是 PDF 文件（前 1 KB 里没有 `%PDF-` 头）—— 是不是改了扩展名？")
     if re.search(rb"/Encrypt\b", data[-8192:]):
         raise PdfError("这份 PDF 加密了，本工具不解密 —— 请先用阅读器打开、另存为一份无密码的 PDF")
+    return data
 
+
+# ---------------------------------------------------------------- 公开接口
+def extract_text(data, *, max_pages=DEFAULT_MAX_PAGES, tolerate_empty=False):
+    """从电子版 PDF 里抽文字。**坏输入一律 `PdfError`（人话）**，绝不返回半真半假的结果。
+
+    `tolerate_empty=True`：抽不到文字时**不抛**，返回 `text=""`（给"扫描件走 OCR"那条路留中间状态）；
+    其它错误（坏文件 / 加密 / 页数超限）照旧抛。
+    """
+    data = _check_pdf(data)
     doc = _Doc(data)
     pages = doc.pages(max_pages)
     chunks = []
@@ -923,9 +1053,46 @@ def extract_text(data, *, max_pages=DEFAULT_MAX_PAGES):
 
     text = _normalise("\n".join(chunks))
     if not text:
+        if tolerate_empty:
+            return PdfText(text="", pages=len(pages), chars=0, warnings=list(warnings))
         detail = "；".join(warnings) if warnings else "这份 PDF 里没有任何可抽取的文字"
         raise PdfError("这份 PDF 里抽不出文字（%s）—— 多半是图片版 / 扫描件：请先用 Word/WPS "
                        "打开另存为 .md 或 .txt，或先做一次 OCR 再上传" % detail)
     if len(text) > MAX_OUTPUT_CHARS:
         raise PdfError("这份 PDF 抽出来的文字超过 %d 字符 —— 不像是简历，拒绝继续" % MAX_OUTPUT_CHARS)
     return PdfText(text=text, pages=len(pages), chars=len(text), warnings=list(warnings))
+
+
+def extract_page_images(data, *, max_pages=DEFAULT_IMAGE_PAGES):
+    """把**扫描件**每页的图片取出来（OCR 的输入）。返回 `(list[PageImage], warnings)`。
+
+    * 每页只取**面积最大**的一张图（一页常带角标/装饰图，全 OCR 会白花钱）；
+    * 只支持 JPEG（原样）与 Flate 8 位 RGB/灰度（现场拼 PNG）；其余**点名格式**跳过；
+    * 超过 `max_pages` 页只取前几页，并在 warnings 里如实说"后面的没识别"。
+    """
+    data = _check_pdf(data)
+    doc = _Doc(data)
+    pages = doc.pages(max_pages, truncate=True)
+    warnings = list(doc.warnings)
+    images, total = [], 0
+    for page_no, page in enumerate(pages, 1):
+        cands = _page_images(doc, page, page_no, warnings)
+        if not cands:
+            continue
+        cands.sort(key=lambda item: item[2], reverse=True)
+        if len(cands) > 1:
+            warnings.append("第 %d 页有 %d 张图，只识别最大的一张" % (page_no, len(cands)))
+        mime, blob, _area = cands[0]
+        if len(blob) > MAX_IMAGE_BYTES:
+            warnings.append("第 %d 页的图片 %s 超过 %s，跳过"
+                            % (page_no, _size(len(blob)), _size(MAX_IMAGE_BYTES)))
+            continue
+        total += len(blob)
+        if total > MAX_IMAGE_TOTAL:
+            warnings.append("整份 PDF 的图片总量超过 %s，后面的页没有识别" % _size(MAX_IMAGE_TOTAL))
+            break
+        images.append(PageImage(page_no, mime, blob))
+    if getattr(doc, "truncated_pages", False):
+        warnings.append("最多识别前 %d 页；更后面的页没有识别（要全读请拆成几份或另存为 .md/.txt）"
+                        % max_pages)
+    return images, warnings

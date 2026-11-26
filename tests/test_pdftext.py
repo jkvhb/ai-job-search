@@ -317,7 +317,105 @@ class CommonShapesTest(unittest.TestCase):
         self.assertEqual(got.text, "inherited")
 
 
-# ---------------------------------------------------------------- 5) 接口形状
+# ---------------------------------------------------------------- 5) 扫描件：抽页面图（OCR 的输入）
+JPEG = b"\xff\xd8\xff\xe0" + b"JPEGDATA" * 4 + b"\xff\xd9"
+
+
+def _image_obj(payload, *, w=10, h=10, colorspace=b"/DeviceRGB", bpc=8,
+               filter_name=b"/DCTDecode", extra=b""):
+    return _stream(payload, filters=filter_name,
+                   extra=(b" /Type /XObject /Subtype /Image /Width %d /Height %d"
+                          b" /ColorSpace %s /BitsPerComponent %d" % (w, h, colorspace, bpc)) + extra)
+
+
+def _scan_pdf(image_objs, *, pages_extra=b""):
+    """每页挂一张图（没有文字内容流）—— 模拟扫描件。"""
+    objs = {1: b"<< /Type /Catalog /Pages 2 0 R >>"}
+    kids = []
+    for i, body in enumerate(image_objs):
+        pnum, inum = 3 + i, 100 + i
+        kids.append(b"%d 0 R" % pnum)
+        objs[pnum] = (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+                      b"/Resources << /XObject << /Im0 %d 0 R >> >>" % inum) + pages_extra + b" >>"
+        objs[inum] = body
+    objs[2] = b"<< /Type /Pages /Kids [" + b" ".join(kids) + b"] /Count %d >>" % len(image_objs)
+    return _pdf(objs)
+
+
+class PageImageTest(unittest.TestCase):
+    """`extract_page_images()`：把扫描件的页面图取出来（JPEG 原样 / Flate→PNG），给 OCR 用。"""
+
+    def test_a_jpeg_image_is_returned_byte_for_byte(self):
+        images, warns = pdftext.extract_page_images(_scan_pdf([_image_obj(JPEG)]))
+        self.assertEqual(len(images), 1)
+        got = images[0]
+        self.assertEqual(got.page, 1)
+        self.assertEqual(got.mime, "image/jpeg")
+        self.assertEqual(got.data, JPEG, "JPEG 必须原样取出：解不码、不重编码")
+        self.assertEqual(warns, [])
+
+    def test_a_flate_rgb_image_becomes_a_valid_png(self):
+        import struct
+        import zlib as _z
+        raw = bytes([255, 0, 0, 0, 255, 0])            # 2×1 RGB
+        payload = _z.compress(raw)
+        images, _ = pdftext.extract_page_images(
+            _scan_pdf([_image_obj(payload, w=2, h=1, filter_name=b"/FlateDecode")]))
+        self.assertEqual(len(images), 1)
+        png = images[0].data
+        self.assertEqual(images[0].mime, "image/png")
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n", "不是合法 PNG 头")
+        w, h, depth, ctype = struct.unpack(">IIBB", png[16:26])
+        self.assertEqual((w, h, depth, ctype), (2, 1, 8, 2), "IHDR 不对（宽/高/位深/颜色类型）")
+        self.assertIn(b"IDAT", png)
+
+    def test_an_image_wrapped_in_a_form_xobject_is_found(self):
+        """扫描件常把图包一层 Form XObject —— 只找页面直属的 `/XObject` 会漏掉整类文件。"""
+        objs = {
+            1: b"<< /Type /Catalog /Pages 2 0 R >>",
+            2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            3: (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+                b"/Resources << /XObject << /Fm1 50 0 R >> >> >>"),
+            50: _stream(b"", extra=b" /Type /XObject /Subtype /Form /BBox [0 0 10 10] "
+                                   b"/Resources << /XObject << /Im1 51 0 R >> >>"),
+            51: _image_obj(JPEG),
+        }
+        images, _ = pdftext.extract_page_images(_pdf(objs))
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0].data, JPEG)
+
+    def test_an_unsupported_filter_is_skipped_with_a_named_warning(self):
+        """CCITT / JBIG2 / JPX 解不了 —— **点名格式**跳过，绝不返回空图冒充成功。"""
+        for name in (b"/CCITTFaxDecode", b"/JBIG2Decode", b"/JPXDecode"):
+            with self.subTest(filter=name):
+                images, warns = pdftext.extract_page_images(
+                    _scan_pdf([_image_obj(b"\x00\x01", filter_name=name)]))
+                self.assertEqual(images, [])
+                self.assertTrue([w for w in warns if name.decode().lstrip("/") in w], warns)
+                self.assertTrue([w for w in warns if "第 1 页" in w], warns)
+
+    def test_the_page_limit_truncates_and_says_so(self):
+        images, warns = pdftext.extract_page_images(_scan_pdf([_image_obj(JPEG)] * 11),
+                                                    max_pages=10)
+        self.assertEqual(len(images), 10)
+        self.assertTrue([w for w in warns if "最多" in w and "10" in w], warns)
+
+    def test_a_text_only_pdf_has_no_images(self):
+        images, warns = pdftext.extract_page_images(_simple(_content(b"(no images) Tj")))
+        self.assertEqual(images, [])
+        self.assertEqual(warns, [])
+
+    def test_tolerate_empty_returns_empty_text_instead_of_raising(self):
+        """OCR 的入口需要"抽不到文字"这个中间状态；严格模式（默认）必须照旧抛。"""
+        blob = _simple(_content(b"() Tj"))
+        got = pdftext.extract_text(blob, tolerate_empty=True)
+        self.assertEqual((got.text, got.chars), ("", 0))
+        self.assertEqual(got.pages, 1)
+        with self.assertRaises(pdftext.PdfError):
+            pdftext.extract_text(blob)
+
+
+# ---------------------------------------------------------------- 6) 接口形状
 class ApiShapeTest(unittest.TestCase):
     def test_result_is_a_plain_object_with_the_documented_fields(self):
         got = pdftext.extract_text(_simple(_content(b"(abc) Tj")))

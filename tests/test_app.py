@@ -4822,7 +4822,23 @@ class ResumePdfPickTest(IsolatedCase):
         self.assertEqual(got["picked"], "简历.md", "编辑区要显示**将要落盘**的名字，不是根本不存在的 .pdf")
         self.assertIn("2 页", got["hint"])
         self.assertIn("字体无法映射", got["hint"], "服务端的 warning 必须如实转达给用户")
+        self.assertNotIn("OCR", got["hint"], "电子版不是 OCR 的，别让界面那么说")
         self.assertEqual(got["alerts"], [])
+
+    def test_an_ocr_result_says_so_and_warns_about_typos(self):
+        """扫描件必须明说"这是 OCR、可能有错字"—— 用户会照着编辑区核对。"""
+        out = self._run([{"name": "扫描件.pdf", "size": 100}],
+                        bytes_=b"%PDF-1.4",
+                        resp={"ok": True, "name": "扫描件", "text": "某同学\nPython", "pages": 2,
+                              "chars": 8, "ocr": True, "ocr_pages": 2,
+                              "warnings": ["第 2 页有 1 张图，只识别最大的一张"]})
+        got = out["results"][0]
+        self.assertEqual(out["unexpected"], [])
+        self.assertIn("扫描件", got["hint"])
+        self.assertIn("OCR", got["hint"])
+        self.assertIn("可能有错字", got["hint"])
+        self.assertIn("只识别最大的一张", got["hint"])
+        self.assertEqual(got["content"], "某同学\nPython")
 
     def test_a_rejected_pdf_never_touches_the_editor(self):
         out = self._run([{"name": "扫描件.pdf", "size": 100}],
@@ -4911,6 +4927,7 @@ class ResumePdfRouteTest(IsolatedCase):
         self.assertEqual(body["chars"], len("Zhang San - Python Engineer"))
         self.assertEqual(body["warnings"], [])
         self.assertEqual(body["name"], "张三", "回给前端的是**将要落盘的名字**（不含 .pdf）")
+        self.assertIs(body["ocr"], False, "电子版不是 OCR 出来的，别让界面那么说")
         self.assertEqual(self._files(), before, "这条路由必须只读：盘上不许多任何文件（含 PDF 副本）")
 
     def test_a_non_pdf_name_is_rejected(self):
@@ -4949,11 +4966,13 @@ class ResumePdfRouteTest(IsolatedCase):
         self.assertIn("PDF", body["error"])
 
     def test_an_image_only_pdf_says_it_cannot_extract(self):
+        """既没文字、也没能识别的页面图 ⇒ 400 说清两件事（别只说"抽不出文字"）。"""
         before = self._files()
         code, body = self._post({"name": "扫描件.pdf",
                                  "b64": self._b64(_simple(_content(b"() Tj")))})
         self.assertEqual(code, 400, body)
-        self.assertIn("抽不出文字", body["error"])
+        self.assertIn("没有可抽取的文字", body["error"])
+        self.assertIn("没有能识别的页面图片", body["error"])
         self.assertEqual(self._files(), before)
 
     def test_an_encrypted_pdf_is_rejected(self):
@@ -4972,6 +4991,104 @@ class ResumePdfRouteTest(IsolatedCase):
         self.assertIs(body["ok"], False)
         self.assertIn("解析 PDF 时出错", body["error"])
         self.assertEqual(self._files(), before)
+
+    # ---- 扫描件：OCR（2026-11-26 用户真实报障的修复）----
+    @staticmethod
+    def _scanned_pdf(pages=1):
+        """图片版 PDF（每页一张 JPEG、没有任何文字）—— 就是用户上传的那种。"""
+        from tests.test_pdftext import JPEG, _image_obj, _scan_pdf
+        return _scan_pdf([_image_obj(JPEG) for _ in range(pages)])
+
+    @staticmethod
+    def _set_vision_key(value="test-key"):
+        """隔离环境里的 config 是默认值（Key 为空）⇒ 想测"有 Key 的 OCR"路径就得先填一个。"""
+        cfg = store.load_config()
+        cfg["vision_model"]["api_key"] = value
+        store.save_config(cfg)
+
+    def test_a_scanned_pdf_is_ocred_and_returns_text(self):
+        self._set_vision_key()
+        calls = []
+
+        def fake(url, cfg):
+            calls.append(url)
+            return "某同学\nPython 工程师\n负责数据标注"
+
+        with mock.patch.object(app.llm, "ocr_resume_image", side_effect=fake):
+            code, body = self._post({"name": "扫描件.pdf", "b64": self._b64(self._scanned_pdf())})
+        self.assertEqual(code, 200, body)
+        self.assertIs(body["ok"], True, body)
+        self.assertIs(body["ocr"], True, "扫描件必须明说这是 OCR 出来的")
+        self.assertEqual(body["ocr_pages"], 1)
+        self.assertIn("Python 工程师", body["text"])
+        self.assertTrue(any("OCR" in w for w in body["warnings"]), body["warnings"])
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].startswith("data:image/jpeg;base64,"), calls[0][:40])
+
+    def test_a_digital_pdf_never_calls_the_ocr_model(self):
+        """电子版免费：一次模型都不许调（调了就是白花钱，而且比本地抽取慢得多）。"""
+        with mock.patch.object(app.llm, "ocr_resume_image",
+                               side_effect=AssertionError("电子版不该调用 OCR")):
+            code, body = self._post({"name": "电子版.pdf", "b64": self._b64(self._simple_pdf())})
+        self.assertEqual(code, 200, body)
+        self.assertIs(body["ocr"], False)
+        self.assertEqual(body["ocr_pages"], 0)
+
+    def test_scanned_pdf_without_a_vision_key_says_what_to_do(self):
+        cfg = store.load_config()
+        cfg["vision_model"]["api_key"] = ""
+        store.save_config(cfg)
+        with mock.patch.object(app.llm, "ocr_resume_image",
+                               side_effect=AssertionError("没 Key 不该调用")):
+            code, body = self._post({"name": "扫描件.pdf", "b64": self._b64(self._scanned_pdf())})
+        self.assertEqual(code, 400, body)
+        self.assertIs(body["ok"], False)
+        self.assertIn("Kimi", body["error"])
+        self.assertIn("设置", body["error"])
+
+    def test_total_ocr_failure_is_a_500_and_writes_nothing(self):
+        self._set_vision_key()
+        before = self._files()
+        with mock.patch.object(app.llm, "ocr_resume_image",
+                               side_effect=RuntimeError("模型接口超时")):
+            code, body = self._post({"name": "扫描件.pdf", "b64": self._b64(self._scanned_pdf())})
+        self.assertEqual(code, 500, body)
+        self.assertIs(body["ok"], False)
+        self.assertIn("OCR", body["error"])
+        self.assertIn("没有写入", body["error"])
+        self.assertEqual(self._files(), before)
+
+    def test_partial_ocr_failure_is_reported_page_by_page(self):
+        self._set_vision_key()
+        calls = {"n": 0}
+
+        def fake(url, cfg):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("第 1 页超时")
+            return "第二页正文"
+
+        with mock.patch.object(app.llm, "ocr_resume_image", side_effect=fake):
+            code, body = self._post({"name": "两页.pdf", "b64": self._b64(self._scanned_pdf(2))})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["ocr_pages"], 1)
+        self.assertIn("第二页正文", body["text"])
+        self.assertTrue(any("第 1 页" in w for w in body["warnings"]), body["warnings"])
+
+    def test_at_most_ten_pages_are_ocred(self):
+        self._set_vision_key()
+        calls = []
+
+        def fake(url, cfg):
+            calls.append(url)
+            return "p"
+
+        with mock.patch.object(app.llm, "ocr_resume_image", side_effect=fake):
+            code, body = self._post({"name": "长.pdf", "b64": self._b64(self._scanned_pdf(11))})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(len(calls), 10, "超过 10 页还继续调模型 = 白花钱")
+        self.assertEqual(body["pages"], 11, "PDF 总页数要如实回")
+        self.assertTrue(any("10" in w for w in body["warnings"]), body["warnings"])
 
 
 class ResumeFilePickRejectTest(IsolatedCase):

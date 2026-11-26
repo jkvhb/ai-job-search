@@ -132,6 +132,12 @@ MAX_JSON_BODY_BYTES = 8 * 1024 * 1024
 #: 前端也会在本地先挡一次（省一次上传），但**判据不能只在前端**（前端可以被绕过）。
 PDF_MAX_BYTES = 5 * 1024 * 1024
 
+#: 抽出来的文字少于这个数 ⇒ 当作"图片版 / 扫描件"，走 OCR（**每页一次视觉模型调用，要花钱**）。
+#: 40 是"一页简历最少也该有这么多字"的下限；正常电子版简历远超它，所以电子版**一次模型都不调**。
+PDF_TEXT_MIN_CHARS = 40
+#: 扫描件最多 OCR 几页（简历够了；超出只识别前几页，并在 warnings 里如实说）
+PDF_OCR_MAX_PAGES = 10
+
 
 def _size_text(n):
     """把字节数写成给人看的字符串（≥1 MB 用 MB 一位小数，否则 KB）。"""
@@ -2878,21 +2884,96 @@ class Handler(BaseHTTPRequestHandler):
                                         "请先压缩或只导出简历那几页再传"
                                         % (_size_text(len(raw)), _size_text(PDF_MAX_BYTES))})
             try:
-                got = pdftext.extract_text(raw)
+                got = pdftext.extract_text(raw, tolerate_empty=True)
             except pdftext.PdfError as e:
-                # 读不出来 = **用户能修的问题**（扫描件/加密/坏文件）⇒ 400 + 原话
+                # 读不出来 = **用户能修的问题**（加密/坏文件）⇒ 400 + 原话
                 log.log_event("resume.pdf_rejected", level="warn", name=name,
                               error=str(e)[:300])
                 return self._send(400, {"ok": False, "error": str(e)})
             except Exception as e:                      # 解析器自己的 bug：500，绝不假装是文件问题
                 log.log_exc("resume.pdf_extract_error", e)
                 return self._send(500, {"ok": False, "error": "解析 PDF 时出错：%s" % e})
+
+            text = got.text
+            warnings = list(got.warnings)
+            ocr_used, ocr_pages = False, 0
             stem = os.path.splitext(store.safe_name(name))[0].strip()
+
+            if len(text.strip()) < PDF_TEXT_MIN_CHARS:
+                # ---- 短/空：**先免费地看看有没有页面图**，再决定值不值得花钱 OCR ----
+                # 为什么不是"短就 OCR"：一份极简的电子版简历（比如只有 20 个字）读得到字，
+                # 硬送 OCR 是白花钱；只有**有页面图**（扫描件）或者**一个字都没有**时才走 OCR。
+                try:
+                    images, img_warn = pdftext.extract_page_images(raw, max_pages=PDF_OCR_MAX_PAGES)
+                except pdftext.PdfError as e:
+                    log.log_event("resume.pdf_rejected", level="warn", name=name,
+                                  error=str(e)[:300])
+                    return self._send(400, {"ok": False, "error": str(e)})
+                except Exception as e:
+                    log.log_exc("resume.pdf_images_error", e)
+                    return self._send(500, {"ok": False, "error": "解析 PDF 图片时出错：%s" % e})
+                warnings.extend(img_warn)
+                if not images and not text.strip():
+                    detail = "；".join(warnings[:3]) if warnings else "没有可用的页面图片"
+                    log.log_event("resume.pdf_ocr_no_image", level="warn", name=name,
+                                  detail=detail[:300])
+                    return self._send(400, {"ok": False, "error":
+                                            "这份 PDF 里既没有可抽取的文字，也没有能识别的页面图片"
+                                            "（%s）—— 请换一份 PDF，或先用别的工具另存为 .md/.txt"
+                                            % detail})
+                if images:
+                    # 图片版 / 扫描件：每页一次视觉模型调用（**要花钱**）
+                    cfg = store.load_config()
+                    vm = cfg.get("vision_model") or {}
+                    if not str(vm.get("api_key") or "").strip():
+                        log.log_event("resume.pdf_ocr_no_key", level="warn", name=name)
+                        return self._send(400, {"ok": False, "error":
+                                                "这份 PDF 里抽不出文字（多半是图片版 / 扫描件），"
+                                                "需要 OCR 才能读：请先在「⚙️ 设置」里填 Kimi 的 Key"
+                                                "（识图模型 kimi-k2.6）并保存，再重新选择这份 PDF。"})
+                    parts, failed = [], []
+                    _t0 = time.time()
+                    for page_no, mime, blob in images:
+                        data_url = "data:%s;base64,%s" % (mime,
+                                                          base64.b64encode(blob).decode("ascii"))
+                        try:
+                            page_text = llm.ocr_resume_image(data_url, cfg)
+                        except Exception as e:
+                            # 单页失败不拖垮整份：记下来继续下一页（用户至少能拿到其余页）
+                            failed.append("第 %d 页：%s" % (page_no, str(e)[:120]))
+                            log.log_event("resume.pdf_ocr_page_failed", level="warn",
+                                          page=page_no, error=str(e)[:300])
+                            continue
+                        if page_text.strip():
+                            parts.append(page_text.strip())
+                            ocr_pages += 1
+                        else:
+                            failed.append("第 %d 页：模型没有返回文字" % page_no)
+                    if not parts:
+                        why = "；".join(failed[:3]) or "模型没有返回文字"
+                        log.log_event("resume.pdf_ocr_error", level="warn", name=name,
+                                      pages=len(images), error=why[:300])
+                        return self._send(500, {"ok": False, "error":
+                                                "OCR 失败：%s（这次没有写入任何内容；"
+                                                "请确认 Kimi 的 Key 有效、网络能通，或换一份文件）"
+                                                % why})
+                    text = "\n\n".join(parts)
+                    ocr_used = True
+                    if failed:
+                        warnings.append("有 %d 页没识别成功：%s"
+                                        % (len(failed), "；".join(failed[:3])))
+                    warnings.append("这是扫描件：文字由 OCR（%s）识别，可能有个别错字 —— "
+                                    "保存前请核对" % (vm.get("model") or "视觉模型"))
+                    log.log_event("resume.pdf_ocr", name=name, pages=len(images),
+                                  ok_pages=ocr_pages, chars=len(text),
+                                  ms=int((time.time() - _t0) * 1000), failed=len(failed))
+
             log.log_event("resume.pdf_loaded", name=stem, pages=got.pages,
-                          chars=got.chars, warnings=len(got.warnings))
-            return self._send(200, {"ok": True, "name": stem, "text": got.text,
-                                    "pages": got.pages, "chars": got.chars,
-                                    "warnings": list(got.warnings)})
+                          chars=len(text), ocr=ocr_used, warnings=len(warnings))
+            return self._send(200, {"ok": True, "name": stem, "text": text,
+                                    "pages": got.pages, "chars": len(text),
+                                    "warnings": warnings,
+                                    "ocr": ocr_used, "ocr_pages": ocr_pages})
 
         if p in ("/api/resumes/choose", "/api/resumes/restore", "/api/resumes/purge"):
             # 三个「改一条版本记录」的动作。它们**只动 `resumes.json`**（purge 只删自己那份快照）：

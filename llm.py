@@ -71,15 +71,29 @@ def parse_json_reply(text):
     raise RuntimeError("JSON 解析失败：%s" % first_err)
 
 
-def ocr_image(image_data_url, cfg):
+#: JD 截图（旧行为，逐字不变）
+_JD_OCR_HINT = ("请完整、逐字转录这张图片中的所有文字内容，包括公司名、岗位名称、薪资、地点、"
+                "岗位职责、任职要求、HR 姓名、联系电话、工作地址等所有字段。"
+                "保持原文，不要总结，不要遗漏任何一行。只输出转录的文字。")
+
+#: 简历/扫描件的一页：不要岗位字段、要保留分段与项目符号（否则简历的条目结构会散成一坨）
+RESUME_OCR_HINT = ("这是一页简历。请逐字转录页面上的全部文字，保留原有的分段、项目符号与顺序；"
+                   "不要总结、不要补充、不要提页码。只输出转录的文字。")
+
+
+def ocr_image(image_data_url, cfg, prompt=None):
+    """图片 → 文字。`prompt` 为空时用 JD 截图的提示词（**旧行为一字不改**）。"""
     vm = cfg["vision_model"]
     messages = [{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": image_data_url}},
-        {"type": "text", "text": "请完整、逐字转录这张图片中的所有文字内容，包括公司名、岗位名称、薪资、地点、"
-                                 "岗位职责、任职要求、HR 姓名、联系电话、工作地址等所有字段。"
-                                 "保持原文，不要总结，不要遗漏任何一行。只输出转录的文字。"}]}]
+        {"type": "text", "text": prompt or _JD_OCR_HINT}]}]
     return call_openai_compatible(vm["base_url"], vm["api_key"], vm["model"], messages,
                                   timeout=180, temperature=vm.get("temperature"))
+
+
+def ocr_resume_image(image_data_url, cfg):
+    """简历的**一页**（扫描件）→ 文字。与 JD 截图共用同一个视觉模型，只换提示词。"""
+    return ocr_image(image_data_url, cfg, prompt=RESUME_OCR_HINT)
 
 
 def repair_json(tm, broken, err):

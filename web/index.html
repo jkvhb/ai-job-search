@@ -2813,15 +2813,20 @@ function rsApplyPdfText(f, r){
   RS_EDIT = {name: target, version: '', content: ''};
   const mother = rsMotherOf(rsStem(target));
   const warns = (r.warnings || []).join('；');
-  rsHint('已从 PDF「' + f.name + '」抽出 ' + (Number(r.pages) || 0) + ' 页 / ' + text.length +
-    ' 字符，保存时按「' + target + '」登记' + (mother
+  // OCR 与本地抽文字要说不同的话：前者可能有错字（必须让用户核对），后者是原文照搬。
+  const head = r.ocr
+    ? '这是扫描件：已用 OCR 识别 ' + (Number(r.ocr_pages) || 0) + ' 页 / ' + text.length +
+      ' 字符（**可能有错字**，保存前请逐段核对）'
+    : '已从 PDF「' + f.name + '」抽出 ' + (Number(r.pages) || 0) + ' 页 / ' + text.length + ' 字符';
+  rsHint(head + '，保存时按「' + target + '」登记' + (mother
       ? '：这一族谱已选定母版 → 保存时会让你选「延续 / 新开一份独立的」。'
       : '（第 1 次修改）。') +
-    ' 抽的是文字流，分栏 / 表格可能串行 —— 保存前请自己过一眼。' +
+    (r.ocr ? '' : ' 抽的是文字流，分栏 / 表格可能串行 —— 保存前请自己过一眼。') +
     (warns ? ' ⚠️ ' + warns : ''));
-  logUI('resume.pdf_loaded', {name: f.name, pages: Number(r.pages) || 0,
+  logUI('resume.pdf_loaded', {name: f.name, pages: Number(r.pages) || 0, ocr: !!r.ocr,
+    ocr_pages: Number(r.ocr_pages) || 0,
     chars: text.length, warnings: (r.warnings || []).length});
-  toast('已读出 PDF 文字 ✓');
+  toast(r.ocr ? '已用 OCR 读出文字 ✓' : '已读出 PDF 文字 ✓');
 }
 $('#resumeFile').addEventListener('change', e=>{
   const f = e.target.files && e.target.files[0];
